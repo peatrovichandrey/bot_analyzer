@@ -1,4 +1,5 @@
 import logging
+from pathlib import Path
 
 from telethon import TelegramClient, errors
 from telethon.tl.types import Message as TLMessage, User, Chat, Channel
@@ -11,6 +12,7 @@ logger = logging.getLogger(__name__)
 
 class BotClient:
     def __init__(self):
+        Path("sessions").mkdir(exist_ok=True)
         self.client = TelegramClient(
             "sessions/bot",
             config.tg_api_id,
@@ -28,12 +30,12 @@ class BotClient:
     async def get_messages(self, chat_id: int, limit: int = 100) -> list[Message]:
         try:
             entity = await self.client.get_entity(chat_id)
-        except errors.ChannelPrivateError:
-            raise RuntimeError("Бот не имеет доступа к чату")
-        except errors.ChannelInvalidError:
-            raise RuntimeError("Чат не найден")
+        except errors.ChannelPrivateError as e:
+            raise RuntimeError("Бот не имеет доступа к чату") from e
+        except errors.ChannelInvalidError as e:
+            raise RuntimeError("Чат не найден") from e
         except ValueError as e:
-            raise RuntimeError(f"Не удалось найти чат: {e}")
+            raise RuntimeError(f"Не удалось найти чат: {e}") from e
 
         raw_messages = await self.client.get_messages(entity, limit=limit)
 
@@ -72,9 +74,7 @@ class BotClient:
         if not msg.sender:
             return f"User {msg.sender_id}"
         if isinstance(msg.sender, User):
-            name = (
-                msg.sender.first_name or ""
-            ) + f" {msg.sender.last_name or ""}".strip()
+            name = f"{msg.sender.first_name or ''} {msg.sender.last_name or ''}"
             return name.strip() or f"User {msg.sender_id}"
         if isinstance(msg.sender, (Chat, Channel)):
             return msg.sender.title or f"Channel {msg.sender_id}"

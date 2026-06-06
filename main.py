@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 
 async def main():
     logger.info("Starting...")
+    config.validate()
 
     user_client = UserClient()
     bot_client = BotClient()

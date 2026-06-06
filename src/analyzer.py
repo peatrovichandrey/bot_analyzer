@@ -55,4 +55,4 @@ class Analyzer:
             return resp.choices[0].message.content or "AI не вернул ответа."
         except Exception as e:
             logger.error("AI API error: %s", e)
-            raise RuntimeError(f"Ошибка при обращении к AI: {e}")
+            raise RuntimeError(f"Ошибка при обращении к AI: {e}") from e

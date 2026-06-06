@@ -1,15 +1,11 @@
 import re
 import logging
+from pathlib import Path
 
 from telethon import TelegramClient, errors
 from telethon.tl.functions.messages import ImportChatInviteRequest
-from telethon.tl.functions.channels import InviteToChannelRequest, JoinChannelRequest
-from telethon.tl.types import (
-    Chat,
-    Channel,
-    updates,
-    updates.TCChatUpdates,
-)
+from telethon.tl.functions.channels import InviteToChannelRequest
+from telethon.tl.types import Chat, Channel
 
 from config import config
 
@@ -18,6 +14,7 @@ logger = logging.getLogger(__name__)
 
 class UserClient:
     def __init__(self):
+        Path("sessions").mkdir(exist_ok=True)
         self.client = TelegramClient(
             "sessions/user",
             config.tg_api_id,
@@ -88,7 +85,7 @@ class UserClient:
         except errors.UserPrivacyRestrictedError as e:
             raise RuntimeError("Бот не может быть добавлен из-за настроек приватности") from e
         except errors.UserNotMutualContactError as e:
-            raise RuntimeError("Бот не может быть добавлен (не взаимный контакт)") from e
+            raise RuntimeError("Бот не может быть добавлен: не взаимный контакт") from e
         except Exception as e:
             logger.warning("Failed to invite bot to %s: %s", chat_id, e)
             raise RuntimeError(f"Не удалось добавить бота в чат: {e}") from e
