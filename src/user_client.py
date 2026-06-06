@@ -1,13 +1,15 @@
-import re
 import logging
+import re
 from pathlib import Path
+from typing import Any
 
 from telethon import TelegramClient, errors
-from telethon.tl.functions.messages import ImportChatInviteRequest
-from telethon.tl.functions.channels import InviteToChannelRequest
-from telethon.tl.types import Chat, Channel
+from telethon.tl.functions.channels import JoinChannelRequest
+from telethon.tl.functions.messages import CheckChatInviteRequest, ImportChatInviteRequest
+from telethon.tl.types import Channel, Chat, ChatInviteAlready, Message as TLMessage, User
 
 from config import config
+from src.models import Message
 
 logger = logging.getLogger(__name__)
 
@@ -42,13 +44,45 @@ class UserClient:
                 return m.group(1)
         return None
 
-    async def join_and_invite_bot(self, invite_link: str) -> int | None:
-        hash_ = self._parse_invite_hash(invite_link)
-        if not hash_:
-            raise ValueError("Не удалось распознать ссылку-приглашение")
+    @staticmethod
+    def _parse_public_username(link: str) -> str | None:
+        value = link.strip()
+        if value.startswith("@"):
+            return value[1:]
 
+        patterns = [
+            r"(?:https?://)?t\.me/([a-zA-Z][a-zA-Z0-9_]{3,31})(?:[/?].*)?$",
+            r"(?:https?://)?telegram\.me/([a-zA-Z][a-zA-Z0-9_]{3,31})(?:[/?].*)?$",
+        ]
+        for pat in patterns:
+            if m := re.search(pat, value):
+                username = m.group(1)
+                if username not in {"joinchat", "addstickers", "share", "c"}:
+                    return username
+        return None
+
+    async def join_chat(self, link: str) -> Any:
+        invite_hash = self._parse_invite_hash(link)
+        if invite_hash:
+            return await self._join_private_invite(invite_hash)
+
+        username = self._parse_public_username(link)
+        if username:
+            return await self._join_public_chat(username)
+
+        raise ValueError(
+            "Не удалось распознать ссылку. Пришлите ссылку вида https://t.me/name или https://t.me/+invite"
+        )
+
+    async def _join_private_invite(self, invite_hash: str) -> Any:
         try:
-            updates_result = await self.client(ImportChatInviteRequest(hash_))
+            updates_result = await self.client(ImportChatInviteRequest(invite_hash))
+            return self._extract_chat(updates_result)
+        except errors.UserAlreadyParticipantError:
+            invite = await self.client(CheckChatInviteRequest(invite_hash))
+            if isinstance(invite, ChatInviteAlready):
+                return invite.chat
+            raise RuntimeError("Аккаунт уже в чате, но не удалось получить сам чат")
         except errors.FloodWaitError as e:
             raise RuntimeError(f"Flood wait: нужно подождать {e.seconds} секунд") from e
         except errors.InviteHashExpiredError as e:
@@ -56,36 +90,74 @@ class UserClient:
         except errors.InviteHashInvalidError as e:
             raise ValueError("Ссылка-приглашение некорректна") from e
 
-        chat_id = self._extract_chat_id(updates_result)
-        if not chat_id:
-            raise RuntimeError("Не удалось определить ID чата после вступления")
-
-        await self._invite_bot(chat_id)
-        return chat_id
+    async def _join_public_chat(self, username: str) -> Any:
+        try:
+            entity = await self.client.get_entity(username)
+            if isinstance(entity, Channel):
+                try:
+                    await self.client(JoinChannelRequest(entity))
+                except errors.UserAlreadyParticipantError:
+                    pass
+            return entity
+        except errors.UsernameInvalidError as e:
+            raise ValueError("Некорректная публичная ссылка Telegram") from e
+        except errors.UsernameNotOccupiedError as e:
+            raise ValueError("Такой публичный Telegram-чат не найден") from e
+        except errors.ChannelPrivateError as e:
+            raise RuntimeError("Чат приватный или недоступен для сервисного аккаунта") from e
+        except errors.FloodWaitError as e:
+            raise RuntimeError(f"Flood wait: нужно подождать {e.seconds} секунд") from e
 
     @staticmethod
-    def _extract_chat_id(upd) -> int | None:
+    def _extract_chat(upd) -> Any:
         if hasattr(upd, "chats") and upd.chats:
             chat = upd.chats[0]
             if isinstance(chat, (Chat, Channel)):
-                return chat.id
-        if hasattr(upd, "chat_id"):
-            return upd.chat_id
-        return None
+                return chat
+        if isinstance(upd, (Chat, Channel)):
+            return upd
+        raise RuntimeError("Не удалось определить чат после вступления")
 
-    async def _invite_bot(self, chat_id: int):
-        chat_entity = await self.client.get_entity(chat_id)
-        bot_username = config.bot_username.lstrip("@")
+    async def get_messages(self, chat: Any, limit: int = 100) -> list[Message]:
+        raw_messages = await self.client.get_messages(chat, limit=limit)
 
+        result: list[Message] = []
+        for m in raw_messages:
+            if not isinstance(m, TLMessage) or not m.text:
+                continue
+
+            sender_name = self._get_sender_name(m)
+            result.append(
+                Message(
+                    id=m.id,
+                    sender_id=m.sender_id,
+                    sender_name=sender_name,
+                    text=m.text,
+                    date=m.date,
+                )
+            )
+
+        result.reverse()
+        return result
+
+    async def get_chat_title(self, chat: Any) -> str:
         try:
-            await self.client(InviteToChannelRequest(chat_entity, [bot_username]))
-            logger.info("Bot @%s invited to chat %s", bot_username, chat_id)
-        except errors.FloodWaitError as e:
-            raise RuntimeError(f"Flood wait: нужно подождать {e.seconds} секунд") from e
-        except errors.UserPrivacyRestrictedError as e:
-            raise RuntimeError("Бот не может быть добавлен из-за настроек приватности") from e
-        except errors.UserNotMutualContactError as e:
-            raise RuntimeError("Бот не может быть добавлен: не взаимный контакт") from e
-        except Exception as e:
-            logger.warning("Failed to invite bot to %s: %s", chat_id, e)
-            raise RuntimeError(f"Не удалось добавить бота в чат: {e}") from e
+            entity = await self.client.get_entity(chat)
+            if isinstance(entity, Chat):
+                return entity.title or "Чат"
+            if isinstance(entity, Channel):
+                return entity.title or "Канал"
+            return "Чат"
+        except Exception:
+            return "Чат"
+
+    @staticmethod
+    def _get_sender_name(msg: TLMessage) -> str:
+        if not msg.sender:
+            return f"User {msg.sender_id}"
+        if isinstance(msg.sender, User):
+            name = f"{msg.sender.first_name or ''} {msg.sender.last_name or ''}"
+            return name.strip() or f"User {msg.sender_id}"
+        if isinstance(msg.sender, (Chat, Channel)):
+            return msg.sender.title or f"Channel {msg.sender_id}"
+        return f"User {msg.sender_id}"

@@ -9,3 +9,8 @@ sessions/
 
 .idea/
 .vscode/
+
+OllamaSetup.exe
+ollama-windows-amd64.zip
+ollama-bin/
+ollama-models/

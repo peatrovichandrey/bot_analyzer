@@ -25,8 +25,25 @@ TG_API_HASH=
 TG_BOT_TOKEN=
 BOT_USERNAME=
 AI_API_KEY=
+AI_PROVIDER=ollama
 AI_MODEL=gpt-4o-mini
 AI_BASE_URL=https://api.openai.com/v1
+OLLAMA_BASE_URL=http://127.0.0.1:11434
+OLLAMA_MODEL=qwen2.5:0.5b
+```
+
+Для локальной модели установите Ollama и скачайте модель:
+
+```powershell
+ollama pull qwen2.5:0.5b
+ollama run qwen2.5:0.5b
+```
+
+В локальной Windows-настройке этого проекта можно использовать bundled Ollama:
+
+```powershell
+.\start_ollama.bat
+.\pull_ollama_model.bat
 ```
 
 ## Совместная работа в master

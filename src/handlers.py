@@ -5,7 +5,6 @@ from aiogram.filters import Command
 from aiogram.types import Message
 
 from src.analyzer import Analyzer
-from src.bot_client import BotClient
 from src.user_client import UserClient
 
 logger = logging.getLogger(__name__)
@@ -14,7 +13,6 @@ MESSAGE_LIMIT = 100
 
 def create_router(
     user_client: UserClient,
-    bot_client: BotClient,
     analyzer: Analyzer,
 ) -> Router:
     router = Router()
@@ -23,7 +21,7 @@ def create_router(
     @router.message(Command("start"))
     async def start_handler(msg: Message):
         await msg.answer(
-            "Привет! Отправь мне ссылку-приглашение в Telegram-чат, "
+            "Привет! Отправь мне ссылку на Telegram-чат, "
             "и я проанализирую последние 100 сообщений."
         )
 
@@ -38,19 +36,19 @@ def create_router(
             await msg.answer("Уже обрабатываю ваш предыдущий запрос, подождите.")
             return
 
-        invite_link = msg.text or msg.caption or ""
-        if not invite_link.strip():
+        chat_link = msg.text or msg.caption or ""
+        if not chat_link.strip():
             return
 
         processing.add(user_id)
-        status_msg = await msg.answer("Присоединяюсь к чату...")
+        status_msg = await msg.answer("Открываю чат...")
 
         try:
-            chat_id = await user_client.join_and_invite_bot(invite_link)
-            await status_msg.edit_text("Присоединился к чату. Читаю сообщения...")
+            chat = await user_client.join_chat(chat_link)
+            await status_msg.edit_text("Чат открыт. Читаю сообщения...")
 
-            messages = await bot_client.get_messages(chat_id, limit=MESSAGE_LIMIT)
-            chat_title = await bot_client.get_chat_title(chat_id)
+            messages = await user_client.get_messages(chat, limit=MESSAGE_LIMIT)
+            chat_title = await user_client.get_chat_title(chat)
 
             if not messages:
                 await status_msg.edit_text(
@@ -65,7 +63,7 @@ def create_router(
             result = await analyzer.analyze(messages)
 
             text = (
-                f"**Анализ чата «{chat_title}»**\n"
+                f"Анализ чата «{chat_title}»\n"
                 f"Проанализировано сообщений: {len(messages)}\n\n"
                 f"{result}"
             )
