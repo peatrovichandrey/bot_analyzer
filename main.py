@@ -2,12 +2,13 @@ import asyncio
 import logging
 
 from aiogram import Bot, Dispatcher
-from aiogram.client.default import DefaultBotProperties
 
 from config import config
 from src.analyzer import Analyzer
-from src.bot_client import BotClient
+from src.database import Database
+from src.group_handlers import create_group_router
 from src.handlers import create_router
+from src.scheduler import run_scheduler
 from src.user_client import UserClient
 
 logging.basicConfig(
@@ -21,26 +22,36 @@ async def main():
     logger.info("Starting...")
 
     user_client = UserClient()
-    bot_client = BotClient()
     analyzer = Analyzer()
-    bot = Bot(
-        token=config.tg_bot_token,
-        default=DefaultBotProperties(parse_mode="Markdown"),
-    )
+    db = Database(config.db_path)
+    await db.init()
+
+    bot = Bot(token=config.tg_bot_token)
     dp = Dispatcher()
 
-    router = create_router(user_client, bot_client, analyzer)
-    dp.include_router(router)
+    # Личный чат: анализ по ссылке (существующая логика)
+    dp.include_router(create_router(user_client, analyzer))
+    # Группы: логирование сообщений + /settings + автосводка
+    dp.include_router(create_group_router(db, analyzer))
 
     await user_client.start()
-    await bot_client.start()
+
+    # Фоновый планировщик автосводок
+    stop = asyncio.Event()
+    scheduler_task = asyncio.create_task(run_scheduler(bot, db, analyzer, stop))
 
     logger.info("Bot is running")
     try:
         await dp.start_polling(bot)
     finally:
+        stop.set()
+        scheduler_task.cancel()
+        try:
+            await scheduler_task
+        except (asyncio.CancelledError, Exception):
+            pass
         await user_client.stop()
-        await bot_client.stop()
+        await db.close()
         await bot.session.close()
 
 

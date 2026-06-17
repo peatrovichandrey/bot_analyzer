@@ -2,6 +2,7 @@
 __pycache__/
 *.py[cod]
 *.egg-info/
+.venv/
 dist/
 build/
 
@@ -9,6 +10,7 @@ build/
 .env
 
 # Telethon sessions
+sessions/
 sessions/*.session
 sessions/*.session-journal
 
