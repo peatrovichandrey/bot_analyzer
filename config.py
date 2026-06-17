@@ -20,6 +20,7 @@ class Config:
     ai_base_url: str = os.getenv("AI_BASE_URL", "https://openrouter.ai/api/v1")
     # Путь к SQLite-базе логов чатов и настроек автосводки
     db_path: str = os.getenv("DB_PATH", "sessions/chat_log.db")
+    required_channel: str = os.getenv("REQUIRED_CHANNEL", "@sutbot_chn")
 
 
 config = Config()

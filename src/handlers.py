@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from dataclasses import dataclass
 from html import escape
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from aiogram.types import (
     Message,
 )
 
+from config import config
 from src.analyzer import Analyzer
 from src.message_mapper import entities_to_html
 from src.models import ThreadGroup, Message as M
@@ -25,6 +27,16 @@ from src.user_client import UserClient
 logger = logging.getLogger(__name__)
 
 START_IMAGE_PATH = Path(__file__).resolve().parent.parent / "assets" / "start-banner.png"
+CHANNEL_CHECK_CALLBACK = "sub:check"
+SUBSCRIBED_STATUSES = {"member", "administrator", "creator"}
+UNSUBSCRIBED_STATUSES = {"left", "kicked", "restricted"}
+
+
+@dataclass(frozen=True)
+class SubscriptionCheck:
+    ok: bool
+    can_check: bool = True
+    reason: str = ""
 
 # (label, hours)
 DATE_RANGES: list[tuple[str, int]] = [
@@ -35,6 +47,8 @@ DATE_RANGES: list[tuple[str, int]] = [
     ("2 недели", 336),
 ]
 HTML_PARSE = "HTML"
+TELEGRAM_TEXT_LIMIT = 4096
+THREAD_PREVIEW_LIMIT = 3800
 
 PROGRESS_STEPS = 4
 MAX_THREADS_IN_SUMMARY = 30  # Telegram limit: 4096 chars
@@ -88,6 +102,53 @@ THEME_KEYWORDS: list[tuple[tuple[str, ...], str]] = [
     (("новост", "анонс", "объявлен"), "📰"),
     (("вопрос", "помог", "как ", "почему", "что делать"), "❓"),
 ]
+
+
+def _required_channel_username() -> str:
+    raw = (config.required_channel or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("https://t.me/"):
+        raw = raw.removeprefix("https://t.me/")
+    elif raw.startswith("http://t.me/"):
+        raw = raw.removeprefix("http://t.me/")
+    return raw.strip("/").lstrip("@")
+
+
+def _required_channel_id() -> str:
+    username = _required_channel_username()
+    return f"@{username}" if username else ""
+
+
+def _required_channel_url() -> str:
+    username = _required_channel_username()
+    return f"https://t.me/{username}" if username else "https://t.me/sutbot_chn"
+
+
+def _subscription_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📢 Подписаться на канал", url=_required_channel_url())],
+        [InlineKeyboardButton(text="✅ Проверить подписку", callback_data=CHANNEL_CHECK_CALLBACK)],
+    ])
+
+
+def _subscription_required_text() -> str:
+    return (
+        "🔒 <b>Сначала подпишись на канал СутьБота</b>\n\n"
+        f"Канал: <a href=\"{escape(_required_channel_url())}\">{escape(_required_channel_id())}</a>\n\n"
+        "После подписки нажми кнопку <b>«Проверить подписку»</b>."
+    )
+
+
+def _subscription_check_failed_text(reason: str = "") -> str:
+    details = f"\n\n<code>{escape(reason)}</code>" if reason else ""
+    return (
+        "⚠️ <b>Не могу проверить подписку на канал.</b>\n\n"
+        "Добавьте бота администратором в канал "
+        f"<a href=\"{escape(_required_channel_url())}\">{escape(_required_channel_id())}</a> "
+        "и попробуйте ещё раз."
+        f"{details}"
+    )
 
 
 def _digit(i: int) -> str:
@@ -174,12 +235,13 @@ def _stats_close_button() -> InlineKeyboardMarkup:
 START_CAPTION = (
     "✨ <b>СутьБот</b> ✨\n"
     "<i>Извлекает суть из чата — ключевые сообщения с кратким комментарием.</i>\n\n"
+    "📢 <b>Перед использованием подпишись на канал:</b>\n"
+    f"<a href=\"{escape(_required_channel_url())}\">{escape(_required_channel_id())}</a>\n\n"
     "📌 <b>Как пользоваться</b>\n"
     "  <b>1.</b> Отправь ссылку на чат\n"
     "  <b>2.</b> Выбери период <i>(или напиши свой: «12 часов», «300 дней»)</i>\n"
     "  <b>3.</b> Получи разбитую по темам сводку\n\n"
-    "📖 Команды: /help · /cancel\n"
-    "👨‍💻 Разработчики: @appledogai · @A_Ndd_ReY"
+    "📖 Команды: /help · /cancel"
 )
 
 HELP_TEXT = (
@@ -314,6 +376,74 @@ def _format_message(msg: M, chat_username: str | None = None) -> str:
     )
 
 
+def _format_message_plain(msg: M, chat_username: str | None = None) -> str:
+    date_str = msg.date.strftime("%d.%m %H:%M")
+    media = f" [{msg.media_type}]" if msg.media_type else ""
+    link = f"\nОригинал: https://t.me/{chat_username}/{msg.id}" if chat_username else ""
+    return f"{msg.sender_name} · {date_str}{media}\n{msg.text}{link}"
+
+
+def _safe_txt_filename(idx: int) -> str:
+    return f"thread_{idx + 1}_full.txt"
+
+
+def _build_thread_texts(
+    thread: ThreadGroup,
+    messages: list[M],
+    idx: int,
+    chat_username: str | None,
+) -> tuple[str, str, bool]:
+    n = len(thread.message_ids)
+    icon = _theme_icon(thread)
+    label = THREAD_TYPE_LABEL.get(thread.type, "Обсуждение")
+    header = [
+        f"{icon} <b>{escape(thread.comment)}</b>",
+        f"<i>{label}</i>  ·  <code>{n}</code> <i>{_pl(n, 'сообщение', 'сообщения', 'сообщений')}</i>",
+        THIN_SEP,
+        "",
+        "💬 <b>Сообщения по теме</b>",
+    ]
+    plain_parts = [
+        f"Тема {idx + 1}: {thread.comment}",
+        f"{label} · {n} {_pl(n, 'сообщение', 'сообщения', 'сообщений')}",
+        "",
+        "Сообщения по теме",
+    ]
+
+    preview_parts = header[:]
+    shown = 0
+    total = 0
+    for mid in thread.message_ids:
+        msg = next((m for m in messages if m.id == mid), None)
+        if msg is None:
+            continue
+        total += 1
+        html_block = _format_message(msg, chat_username)
+        plain_parts.extend(["", _format_message_plain(msg, chat_username)])
+        candidate = "\n".join([*preview_parts, "", html_block])
+        if len(candidate) <= THREAD_PREVIEW_LIMIT:
+            preview_parts.extend(["", html_block])
+            shown += 1
+
+    truncated = shown < total
+    if truncated:
+        hidden = total - shown
+        preview_parts.extend([
+            "",
+            (
+                f"<i>Показано {shown} из {total} "
+                f"{_pl(total, 'сообщения', 'сообщений', 'сообщений')}."
+                " Полная тема прикреплена TXT-файлом ниже.</i>"
+            ),
+        ])
+
+    preview = "\n".join(preview_parts)
+    if len(preview) > TELEGRAM_TEXT_LIMIT:
+        preview = preview[: THREAD_PREVIEW_LIMIT] + "\n\n<i>Полная тема прикреплена TXT-файлом ниже.</i>"
+
+    return preview, "\n".join(plain_parts), truncated
+
+
 def create_router(user_client: UserClient, analyzer: Analyzer) -> Router:
     router = Router()
     processing: set[int] = set()
@@ -323,6 +453,81 @@ def create_router(user_client: UserClient, analyzer: Analyzer) -> Router:
 
     def _get_lock(uid: int) -> asyncio.Lock:
         return locks.setdefault(uid, asyncio.Lock())
+
+    async def _check_subscription(bot, uid: int) -> SubscriptionCheck:
+        channel_id = _required_channel_id()
+        if not channel_id:
+            return SubscriptionCheck(ok=True)
+        try:
+            member = await bot.get_chat_member(channel_id, uid)
+            status = str(member.status).rsplit(".", 1)[-1].lower()
+            if status in SUBSCRIBED_STATUSES:
+                return SubscriptionCheck(ok=True)
+            if status in UNSUBSCRIBED_STATUSES:
+                return SubscriptionCheck(ok=False)
+            return SubscriptionCheck(ok=False, reason=f"unknown status: {status}")
+        except TelegramBadRequest as e:
+            reason = str(e)
+            logger.warning(
+                "Subscription check failed for uid=%s channel=%s: %s",
+                uid, channel_id, reason,
+            )
+            lowered = reason.lower()
+            if "user not found" in lowered or "member not found" in lowered:
+                return SubscriptionCheck(ok=False)
+            return SubscriptionCheck(ok=False, can_check=False, reason=reason)
+        except Exception as e:
+            reason = str(e)
+            logger.warning(
+                "Subscription check failed for uid=%s channel=%s: %s",
+                uid, channel_id, reason,
+            )
+            return SubscriptionCheck(ok=False, can_check=False, reason=reason)
+
+    async def _ensure_subscription_for_message(msg: Message) -> bool:
+        if msg.from_user is None:
+            return False
+        check = await _check_subscription(msg.bot, msg.from_user.id)
+        if check.ok:
+            return True
+        if not check.can_check:
+            await msg.answer(
+                _subscription_check_failed_text(check.reason),
+                reply_markup=_subscription_keyboard(),
+                parse_mode=HTML_PARSE,
+                disable_web_page_preview=True,
+            )
+            return False
+        await msg.answer(
+            _subscription_required_text(),
+            reply_markup=_subscription_keyboard(),
+            parse_mode=HTML_PARSE,
+            disable_web_page_preview=True,
+        )
+        return False
+
+    async def _ensure_subscription_for_callback(cq: CallbackQuery) -> bool:
+        if cq.from_user is None:
+            return False
+        check = await _check_subscription(cq.message.bot, cq.from_user.id)
+        if check.ok:
+            return True
+        if not check.can_check:
+            await cq.answer("Бот не может проверить канал.", show_alert=True)
+            text = _subscription_check_failed_text(check.reason)
+        else:
+            await cq.answer("Сначала подпишись на канал.", show_alert=True)
+            text = _subscription_required_text()
+        try:
+            await cq.message.answer(
+                text,
+                reply_markup=_subscription_keyboard(),
+                parse_mode=HTML_PARSE,
+                disable_web_page_preview=True,
+            )
+        except Exception:
+            pass
+        return False
 
     async def _wipe_session(bot, uid: int) -> None:
         old = sessions.pop(uid, None)
@@ -498,22 +703,74 @@ def create_router(user_client: UserClient, analyzer: Analyzer) -> Router:
 
     @router.message(Command("start"), F.chat.type == "private")
     async def start(msg: Message):
+        check = (
+            await _check_subscription(msg.bot, msg.from_user.id)
+            if msg.from_user is not None else SubscriptionCheck(ok=False)
+        )
+        text = START_CAPTION
+        if check.ok:
+            text += "\n\n✅ <b>Подписка подтверждена.</b> Пришли ссылку на чат."
+        elif not check.can_check:
+            text += "\n\n" + _subscription_check_failed_text(check.reason)
+        else:
+            text += "\n\n👇 Подпишись и нажми <b>«Проверить подписку»</b>."
+        reply_markup = None if check.ok else _subscription_keyboard()
         if START_IMAGE_PATH.exists():
             await msg.answer_photo(
                 FSInputFile(START_IMAGE_PATH),
-                caption=START_CAPTION,
+                caption=text,
+                reply_markup=reply_markup,
                 parse_mode=HTML_PARSE,
             )
         else:
-            await msg.answer(START_CAPTION, parse_mode=HTML_PARSE)
+            await msg.answer(
+                text,
+                reply_markup=reply_markup,
+                parse_mode=HTML_PARSE,
+                disable_web_page_preview=True,
+            )
+
+    @router.callback_query(F.data == CHANNEL_CHECK_CALLBACK)
+    async def check_subscription(cq: CallbackQuery):
+        if cq.from_user is None:
+            return
+        check = await _check_subscription(cq.message.bot, cq.from_user.id)
+        if check.ok:
+            await cq.answer("Подписка подтверждена ✅", show_alert=True)
+            try:
+                await cq.message.edit_reply_markup(reply_markup=None)
+            except Exception:
+                pass
+            await cq.message.answer(
+                "✅ <b>Готово.</b> Теперь пришли ссылку на чат для анализа.",
+                parse_mode=HTML_PARSE,
+            )
+            return
+        if not check.can_check:
+            await cq.answer("Бот не может проверить канал.", show_alert=True)
+            try:
+                await cq.message.answer(
+                    _subscription_check_failed_text(check.reason),
+                    reply_markup=_subscription_keyboard(),
+                    parse_mode=HTML_PARSE,
+                    disable_web_page_preview=True,
+                )
+            except Exception:
+                pass
+            return
+        await cq.answer("Подписка пока не найдена.", show_alert=True)
 
     @router.message(Command("help"), F.chat.type == "private")
     async def help_cmd(msg: Message):
+        if not await _ensure_subscription_for_message(msg):
+            return
         await msg.answer(HELP_TEXT, parse_mode=HTML_PARSE, disable_web_page_preview=True)
 
     @router.message(Command("cancel"), F.chat.type == "private")
     async def cancel_cmd(msg: Message):
         if msg.from_user is None:
+            return
+        if not await _ensure_subscription_for_message(msg):
             return
         uid = msg.from_user.id
         had_pending = pending.pop(uid, None) is not None
@@ -531,6 +788,8 @@ def create_router(user_client: UserClient, analyzer: Analyzer) -> Router:
     @router.message(F.chat.type == "private")
     async def text_handler(msg: Message):
         if msg.from_user is None:
+            return
+        if not await _ensure_subscription_for_message(msg):
             return
         uid = msg.from_user.id
         text = (msg.text or "").strip()
@@ -572,6 +831,8 @@ def create_router(user_client: UserClient, analyzer: Analyzer) -> Router:
     async def cancel_pick(cq: CallbackQuery):
         if cq.from_user is None:
             return
+        if not await _ensure_subscription_for_callback(cq):
+            return
         uid = cq.from_user.id
         pending.pop(uid, None)
         if cq.message:
@@ -584,6 +845,8 @@ def create_router(user_client: UserClient, analyzer: Analyzer) -> Router:
     @router.callback_query(F.data.startswith("hours:"))
     async def choose_hours(cq: CallbackQuery):
         if cq.from_user is None or cq.data is None:
+            return
+        if not await _ensure_subscription_for_callback(cq):
             return
         uid = cq.from_user.id
         state = pending.get(uid)
@@ -624,6 +887,8 @@ def create_router(user_client: UserClient, analyzer: Analyzer) -> Router:
     async def refresh(cq: CallbackQuery):
         if cq.from_user is None:
             return
+        if not await _ensure_subscription_for_callback(cq):
+            return
         uid = cq.from_user.id
         s = sessions.get(uid)
         if not s:
@@ -653,6 +918,8 @@ def create_router(user_client: UserClient, analyzer: Analyzer) -> Router:
     async def show_stats(cq: CallbackQuery):
         if cq.from_user is None:
             return
+        if not await _ensure_subscription_for_callback(cq):
+            return
         uid = cq.from_user.id
         s = sessions.get(uid)
         if not s:
@@ -681,6 +948,8 @@ def create_router(user_client: UserClient, analyzer: Analyzer) -> Router:
     async def close_stats(cq: CallbackQuery):
         if cq.from_user is None:
             return
+        if not await _ensure_subscription_for_callback(cq):
+            return
         uid = cq.from_user.id
         s = sessions.get(uid)
         if s and s.get("stats_msg_id"):
@@ -698,12 +967,16 @@ def create_router(user_client: UserClient, analyzer: Analyzer) -> Router:
 
     @router.callback_query(F.data == "noop")
     async def noop(cq: CallbackQuery):
+        if not await _ensure_subscription_for_callback(cq):
+            return
         await cq.answer()
 
     @router.callback_query(F.data.startswith("pg:"))
     async def paginate(cq: CallbackQuery):
         """Перелистывание страниц списка тем."""
         if cq.from_user is None or cq.data is None:
+            return
+        if not await _ensure_subscription_for_callback(cq):
             return
         uid = cq.from_user.id
         s = sessions.get(uid)
@@ -727,6 +1000,8 @@ def create_router(user_client: UserClient, analyzer: Analyzer) -> Router:
     @router.callback_query(F.data.startswith("thr:"))
     async def show_thread(cq: CallbackQuery):
         if cq.from_user is None or cq.data is None:
+            return
+        if not await _ensure_subscription_for_callback(cq):
             return
         uid = cq.from_user.id
 
@@ -765,29 +1040,14 @@ def create_router(user_client: UserClient, analyzer: Analyzer) -> Router:
                 chat_username = s.get("chat_username")
                 bot = cq.message.bot
 
-                n = len(thread.message_ids)
-                icon = _theme_icon(thread)
-                label = THREAD_TYPE_LABEL.get(thread.type, "Обсуждение")
-                parts = [
-                    f"{icon} <b>{escape(thread.comment)}</b>",
-                    f"<i>{label}</i>  ·  <code>{n}</code> <i>{_pl(n, 'сообщение', 'сообщения', 'сообщений')}</i>",
-                    THIN_SEP,
-                    "",
-                    "💬 <b>Сообщения по теме</b>",
-                ]
+                text, full_text, is_truncated = _build_thread_texts(
+                    thread, msgs, idx, chat_username,
+                )
                 docs = []
                 for mid in thread.message_ids:
                     msg = next((m for m in msgs if m.id == mid), None)
-                    if msg is None:
-                        continue
-                    parts.append("")
-                    parts.append(_format_message(msg, chat_username))
-                    if msg.media_type == "документ":
+                    if msg is not None and msg.media_type == "документ":
                         docs.append(msg)
-
-                text = "\n".join(parts)
-                if len(text) > 4000:
-                    text = text[:4000] + "\n\n<i>… сообщения обрезаны</i>"
 
                 # Удаляем ранее присланные документы предыдущей темы
                 for did in s.get("doc_msg_ids", []):
@@ -807,6 +1067,19 @@ def create_router(user_client: UserClient, analyzer: Analyzer) -> Router:
                 except TelegramBadRequest:
                     pass
 
+                sent_doc_ids: list[int] = []
+                if is_truncated:
+                    f = BufferedInputFile(
+                        full_text.encode("utf-8"),
+                        filename=_safe_txt_filename(idx),
+                    )
+                    sent = await bot.send_document(
+                        chat_id=uid,
+                        document=f,
+                        caption="📄 Полная тема TXT",
+                    )
+                    sent_doc_ids.append(sent.message_id)
+
                 if docs:
                     async def _send_doc(m):
                         media = await user_client.get_media_data(chat_id, m.id)
@@ -821,7 +1094,9 @@ def create_router(user_client: UserClient, analyzer: Analyzer) -> Router:
                         return [h.message_id, d.message_id]
 
                     results = await asyncio.gather(*[_send_doc(m) for m in docs])
-                    s["doc_msg_ids"] = [m for r in results for m in r]
+                    sent_doc_ids.extend(m for r in results for m in r)
+
+                s["doc_msg_ids"] = sent_doc_ids
         except Exception as e:
             logger.exception("show_thread error for uid=%s: %s", uid, e)
             try:
@@ -833,6 +1108,8 @@ def create_router(user_client: UserClient, analyzer: Analyzer) -> Router:
     async def back_to_themes(cq: CallbackQuery):
         """Возврат от сообщений темы к списку тем."""
         if cq.from_user is None:
+            return
+        if not await _ensure_subscription_for_callback(cq):
             return
         uid = cq.from_user.id
         s = sessions.get(uid)

@@ -459,7 +459,7 @@ class Analyzer:
             return _heuristic_fallback(messages)
         except Exception as e:
             logger.error("AI API error: %s", e)
-            raise RuntimeError(f"Ошибка AI: {e}") from e
+            return _heuristic_fallback(messages)
 
     async def _analyze_parallel(
         self, messages: list[Message], chat_title: str, on_progress: callable = None,

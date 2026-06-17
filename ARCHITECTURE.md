@@ -99,6 +99,7 @@ ThreadGroup(message_ids: list[int], comment: str, type: str)
 
 ### Сценарий
 ```
+0. /start / любое действие в личке     → проверка подписки на REQUIRED_CHANNEL
 1. Пользователь шлёт ссылку            → text_handler сохраняет pending[uid]={link}
 2. Бот показывает клавиатуру периода   → _date_keyboard()  (callback hours:<N>)
    (или период вводится текстом         → period.parse_period)
@@ -112,6 +113,18 @@ ThreadGroup(message_ids: list[int], comment: str, type: str)
      user_client.leave_chat()           # выходим, если вступали ради анализа
 ```
 Прогресс показывается через `_progress_text()` (редактирование статус-сообщения).
+
+### Обязательная подписка
+Для личного сценария перед использованием требуется подписка на канал из
+`config.required_channel` / `.env REQUIRED_CHANNEL` (по умолчанию `@sutbot_chn`).
+
+- `/start` показывает канал и кнопки `Подписаться на канал` / `Проверить подписку`.
+- Проверка идёт через Bot API `get_chat_member(REQUIRED_CHANNEL, user_id)`.
+- Все личные действия (`/help`, `/cancel`, ссылка, выбор периода, статистика,
+  просмотр темы, обновление) сначала проходят через `_ensure_subscription_*`.
+- Если пользователь не найден среди участников, сценарий блокируется и бот просит
+  подписаться. Если бот не может проверить канал, пользователю показывается
+  отдельная ошибка с просьбой добавить бота администратором канала.
 
 ### UI тем (ключевая фича «отображение тем»)
 Реализовано **редактированием одного и того же сообщения** (`edit_message_text`):
@@ -134,6 +147,13 @@ ThreadGroup(message_ids: list[int], comment: str, type: str)
 сообщение форматирует `_format_message()` (автор, время, текст, для публичных
 чатов — ссылка `↗` на оригинал `https://t.me/<username>/<msg_id>`).
 
+Длинные темы не режутся вслепую. `show_thread` собирает превью через
+`_build_thread_texts`: в сообщение попадают только первые сообщения темы,
+которые помещаются в лимит Telegram (`THREAD_PREVIEW_LIMIT`). Если тема целиком
+не влезла, бот отправляет ниже `thread_<N>_full.txt` с полным plain-text
+содержимым темы. Если всё влезло, TXT-файл не создаётся. При переходе назад или
+на другую тему этот TXT удаляется вместе с документами темы (`doc_msg_ids`).
+
 ### `Analyzer` (`src/analyzer.py`)
 - `analyze()`: **кэш по диапазону сообщений** (`_cache_key` = `chat_title` +
   отсортированные id, LRU `OrderedDict`, `ANALYSIS_CACHE_MAX = 64`) → пре-фильтр
@@ -147,6 +167,9 @@ ThreadGroup(message_ids: list[int], comment: str, type: str)
   восстановление обрезанного JSON → regex-фолбэк → эвристика
   (`_heuristic_fallback`, группировка по медиа/длине/авторам). Цель — **никогда
   не падать** на кривом ответе модели.
+- Если AI API падает исключением (ошибка модели, лимит, сбой OpenRouter),
+  `analyze` не валит пользовательский сценарий, а возвращает
+  `_heuristic_fallback(messages)`.
 - LLM-клиент: `AsyncOpenAI`, base_url = OpenRouter, модель из `config.ai_model`.
 
 ---
@@ -252,6 +275,7 @@ run_scheduler: каждые 60с → db.get_enabled_chats() → для кажд�
 | `TG_BOT_TOKEN` | токен бота (@BotFather) |
 | `OPENROUTER_API_KEY`, `AI_MODEL`, `AI_BASE_URL` | LLM через OpenRouter |
 | `DB_PATH` | путь к SQLite (по умолчанию `sessions/chat_log.db`) |
+| `REQUIRED_CHANNEL` | канал обязательной подписки для личного сценария (по умолчанию `@sutbot_chn`) |
 
 Запуск: `python main.py` (или `run_bot.bat`). Первый старт Telethon может
 запросить интерактивный логин user-аккаунта (создаётся `sessions/user.session`).
@@ -263,6 +287,10 @@ run_scheduler: каждые 60с → db.get_enabled_chats() → для кажд�
 - **Приватность бота**: чтобы поток №2 видел сообщения группы, у бота должна быть
   отключена приватность у @BotFather **или** выданы права администратора. Иначе
   Bot API не доставляет апдейты с чужими сообщениями.
+- **Проверка подписки на канал**: для `get_chat_member` бот должен иметь доступ к
+  каналу `REQUIRED_CHANNEL`. На практике для канала его нужно добавить
+  администратором, иначе подписчик может быть реально подписан, но Bot API всё
+  равно не даст проверить статус.
 - **Время автосводки — локальное** для сервера, где запущен бот (используется
   `datetime.now()`, без таймзон).
 - **Оформление**: везде `parse_mode="HTML"`, жирные заголовки, тематические
@@ -290,5 +318,9 @@ run_scheduler: каждые 60с → db.get_enabled_chats() → для кажд�
   `settings_cb`, при необходимости — поле в `chat_settings` и ветка `is_due`.
 - Сменить хранилище → реализовать интерфейс `Database` (database.py).
 - Поменять LLM → `config.ai_model` / `Analyzer` (analyzer.py).
+- Поменять канал обязательной подписки → `.env REQUIRED_CHANNEL` /
+  `config.required_channel`.
+- Поменять поведение длинных тем → `THREAD_PREVIEW_LIMIT`, `_build_thread_texts`,
+  `_format_message_plain` (handlers.py).
 - Формат автосводки → `chat_summary.build_chat_summary`.
 ```
