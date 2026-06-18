@@ -20,6 +20,7 @@ from src.database import (
     MODE_HOURS,
     MODE_WEEKLY,
 )
+from src.period import Period
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +39,7 @@ def _parse_hhmm(value: str) -> tuple[int, int]:
 
 def period_label(s: ChatSettings) -> str:
     if s.mode == MODE_HOURS:
-        return f"за последние {s.period_hours} ч"
+        return f"за последние {Period(hours=s.period_hours).label}"
     if s.mode == MODE_WEEKLY:
         return "за неделю"
     return "за сутки"

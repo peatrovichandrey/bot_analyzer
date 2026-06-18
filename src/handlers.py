@@ -275,6 +275,31 @@ HELP_TEXT = (
 )
 
 
+def _group_summary_instructions(bot_username: str | None) -> str:
+    """Инструкция «добавь бота в группу для /summary» (для личных /start и /help).
+
+    Использует реальный @username бота (`bot.me()`), а не зашитую строку.
+    """
+    handle = f"@{escape(bot_username)}" if bot_username else "этого бота"
+    return (
+        "👥 <b>СВОДКИ ПРЯМО В ГРУППЕ</b>\n"
+        "─────────────────\n"
+        f"Добавь {handle} в свой чат — и администратор сможет получать "
+        "краткий разбор обсуждений за период.\n\n"
+        "📌 <b>Как добавить</b> <i>(только админ чата)</i>\n"
+        "<blockquote>"
+        "<b>1.</b> Настройки группы → <i>Участники</i> → <i>Добавить</i>\n"
+        f"<b>2.</b> Выбери {handle}\n"
+        "<b>3.</b> Выдай права администратора <i>(или отключи приватность "
+        "у @BotFather)</i> — иначе бот не видит сообщения\n"
+        "<b>4.</b> Открой <code>/settings</code> и задай время — автосводка "
+        "включится и будет приходить по расписанию"
+        "</blockquote>\n"
+        "📊 <code>/summary</code> — сводка по запросу в любой момент "
+        "<i>(для админов)</i>"
+    )
+
+
 def _progress_bar(step: int, total: int = PROGRESS_STEPS) -> str:
     step = max(0, min(total, step))
     return "🟩" * step + "⬜" * (total - step)
@@ -800,6 +825,14 @@ def create_router(user_client: UserClient, analyzer: Analyzer) -> Router:
                 parse_mode=HTML_PARSE,
                 disable_web_page_preview=True,
             )
+        # Отдельным сообщением (caption фото ограничен 1024 символами):
+        # как добавить бота в группу для /summary.
+        me = await msg.bot.me()
+        await msg.answer(
+            _group_summary_instructions(me.username),
+            parse_mode=HTML_PARSE,
+            disable_web_page_preview=True,
+        )
 
     @router.callback_query(F.data == CHANNEL_CHECK_CALLBACK)
     async def check_subscription(cq: CallbackQuery):
@@ -835,7 +868,12 @@ def create_router(user_client: UserClient, analyzer: Analyzer) -> Router:
     async def help_cmd(msg: Message):
         if not await _ensure_subscription_for_message(msg):
             return
-        await msg.answer(HELP_TEXT, parse_mode=HTML_PARSE, disable_web_page_preview=True)
+        me = await msg.bot.me()
+        await msg.answer(
+            HELP_TEXT + "\n\n" + _group_summary_instructions(me.username),
+            parse_mode=HTML_PARSE,
+            disable_web_page_preview=True,
+        )
 
     @router.message(Command("cancel"), F.chat.type == "private")
     async def cancel_cmd(msg: Message):
