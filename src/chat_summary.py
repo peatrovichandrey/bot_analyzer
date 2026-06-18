@@ -7,8 +7,11 @@
 
 import logging
 from collections import Counter
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from html import escape
+
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from src.analyzer import Analyzer
 from src.database import LoggedMessage
@@ -19,6 +22,8 @@ logger = logging.getLogger(__name__)
 
 THIN_SEP = "─────────────────"
 THICK_SEP = "━━━━━━━━━━━━━━━"
+TELEGRAM_TEXT_LIMIT = 4096
+THREAD_PREVIEW_LIMIT = 3800
 
 # Иконки по типу ветки (по смыслу темы)
 THREAD_TYPE_ICON = {
@@ -41,15 +46,15 @@ THREAD_TYPE_LABEL = {
     "problem": "Проблема",
     "task": "Задача",
 }
-# Типы веток, которые считаем «ключевыми» (решения/итоги)
 KEY_TYPES = {"decision", "task", "insight", "answer"}
 
 MAX_THEMES = 12
 MAX_KEY_MESSAGES = 6
 TOP_AUTHORS = 5
 MEDALS = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣"]
+THREADS_PER_PAGE = 8
+THEME_BTN_MAXLEN = 40
 
-# Эмодзи «по смыслу темы» — подбираются по ключевым словам в комментарии.
 THEME_KEYWORDS: list[tuple[tuple[str, ...], str]] = [
     (("работ", "задач", "проект", "дедлайн", "релиз", "deploy", "деплой", "баг", "код"), "💼"),
     (("встреч", "событие", "праздник", "вечеринк", "мероприят", "созвон", "митап"), "🎉"),
@@ -70,17 +75,32 @@ DIGIT_EMOJI = {
 }
 
 
+@dataclass
+class SummaryResult:
+    """Результат автосводки: текст + данные для интерактивных кнопок."""
+    text: str
+    threads: list
+    messages: list[Message]
+    chat_title: str
+
+
 def _digit(i: int) -> str:
     return DIGIT_EMOJI.get(i, f"#{i}")
 
 
 def _theme_icon(comment: str, thread_type: str) -> str:
-    """Эмодзи для темы: сперва по ключевым словам, затем по типу ветки."""
     low = (comment or "").lower()
     for keywords, emoji in THEME_KEYWORDS:
         if any(k in low for k in keywords):
             return emoji
     return THREAD_TYPE_ICON.get(thread_type, "💬")
+
+
+def _theme_btn_label(thread) -> str:
+    text = " ".join((thread.comment or "Тема").split())
+    if len(text) > THEME_BTN_MAXLEN:
+        text = text[: THEME_BTN_MAXLEN - 1].rstrip() + "…"
+    return text
 
 
 def _to_models(messages: list[LoggedMessage]) -> list[Message]:
@@ -106,7 +126,6 @@ def _trim(text: str, limit: int = 160) -> str:
 
 
 def _thread_block(i: int, t, msg_by_id: dict[int, Message]) -> list[str]:
-    """Блок темы в формате, аналогичном handlers._summary_thread_block."""
     names = sorted({
         m.sender_name for mid in t.message_ids
         if (m := msg_by_id.get(mid)) is not None
@@ -129,13 +148,104 @@ def _thread_block(i: int, t, msg_by_id: dict[int, Message]) -> list[str]:
     return lines
 
 
+def _page_count(total: int) -> int:
+    return max(1, (total + THREADS_PER_PAGE - 1) // THREADS_PER_PAGE)
+
+
+def themes_keyboard(threads: list, page: int = 0) -> InlineKeyboardMarkup:
+    """Клавиатура списка тем с пагинацией ( для группы)."""
+    rows: list[list[InlineKeyboardButton]] = []
+    pages = _page_count(len(threads))
+    page = max(0, min(page, pages - 1))
+    start = page * THREADS_PER_PAGE
+    end = min(start + THREADS_PER_PAGE, len(threads))
+
+    for i in range(start, end):
+        t = threads[i]
+        icon = _theme_icon(t.comment, t.type)
+        rows.append([InlineKeyboardButton(
+            text=f"{icon} {_theme_btn_label(t)}",
+            callback_data=f"gthr:{i}",
+        )])
+
+    if pages > 1:
+        nav: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav.append(InlineKeyboardButton(text="◀️ Пред", callback_data=f"gpg:{page - 1}"))
+        nav.append(InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data="noop"))
+        if page < pages - 1:
+            nav.append(InlineKeyboardButton(text="След ▶️", callback_data=f"gpg:{page + 1}"))
+        rows.append(nav)
+
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def back_to_themes_button() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⬅️ Назад к темам", callback_data="gthr_back")]
+    ])
+
+
+def _format_message(msg: Message) -> str:
+    if msg.sender_id:
+        sender = f'<b><a href="tg://user?id={msg.sender_id}">{escape(msg.sender_name)}</a></b>'
+    else:
+        sender = f"<b>{escape(msg.sender_name)}</b>"
+    date_str = msg.date.strftime("%d.%m %H:%M")
+    txt = escape(msg.text or "")
+    plain_len = len(msg.text or "")
+    quote_tag = "blockquote expandable" if plain_len > 350 else "blockquote"
+    return (
+        f"👤 {sender}  <i>· {date_str}</i>\n"
+        f"<{quote_tag}>{txt}</blockquote>"
+    )
+
+
+def build_thread_detail(thread, messages: list[Message], idx: int) -> str:
+    """Текст темы со всеми сообщениями (для показа по кнопке)."""
+    n = len(thread.message_ids)
+    icon = _theme_icon(thread.comment, thread.type)
+    label = THREAD_TYPE_LABEL.get(thread.type, "Обсуждение")
+    header = [
+        f"{icon} <b>{escape(thread.comment)}</b>",
+        f"<i>{label}</i>  ·  <code>{n}</code> <i>{_pl(n, 'сообщение', 'сообщения', 'сообщений')}</i>",
+        THIN_SEP,
+        "",
+        "💬 <b>Сообщения по теме</b>",
+    ]
+
+    preview_parts = header[:]
+    shown = 0
+    for mid in thread.message_ids:
+        msg = next((m for m in messages if m.id == mid), None)
+        if msg is None:
+            continue
+        html_block = _format_message(msg)
+        candidate = "\n".join([*preview_parts, "", html_block])
+        if len(candidate) <= THREAD_PREVIEW_LIMIT:
+            preview_parts.extend(["", html_block])
+            shown += 1
+
+    if shown < n:
+        preview_parts.extend([
+            "",
+            f"<i>Показано {shown} из {n} "
+            f"{_pl(n, 'сообщения', 'сообщений', 'сообщений')}.</i>",
+        ])
+
+    preview = "\n".join(preview_parts)
+    if len(preview) > TELEGRAM_TEXT_LIMIT:
+        preview = preview[:THREAD_PREVIEW_LIMIT] + "\n\n<i>… тема обрезана</i>"
+    return preview
+
+
 async def build_chat_summary(
     messages: list[LoggedMessage],
     chat_title: str,
     period_label: str,
     analyzer: Analyzer,
-) -> str:
-    """Собрать текст автосводки (HTML). Возвращает готовое сообщение."""
+) -> SummaryResult:
+    """Собрать текст автосводки (HTML) + данные для интерактивных кнопок."""
     models = _to_models(messages)
     by_id = {m.id: m for m in models}
 
@@ -149,7 +259,6 @@ async def build_chat_summary(
     authors = Counter(m.sender_name for m in models)
     n_authors = len(authors)
 
-    # === Шапка (как в handlers._summary_header) ===
     lines = [
         f"📋 <b>СВОДКА ЧАТА</b>",
         f"<i>«{escape(chat_title)}»</i>",
@@ -164,7 +273,6 @@ async def build_chat_summary(
         "",
     ]
 
-    # === Темы (нумерованные, как в handlers) ===
     if threads:
         for i, t in enumerate(threads[:MAX_THEMES], 1):
             lines.extend(_thread_block(i, t, by_id))
@@ -178,7 +286,6 @@ async def build_chat_summary(
         lines.append("<i>Не удалось выделить отдельные темы.</i>")
         lines.append("")
 
-    # === Ключевые сообщения / решения ===
     key_msgs: list[tuple[str, Message]] = []
     for t in threads:
         if t.type not in KEY_TYPES:
@@ -201,7 +308,6 @@ async def build_chat_summary(
             )
         lines.append("")
 
-    # === Активность участников ===
     top = authors.most_common(TOP_AUTHORS)
     if top:
         lines.append("📊 <b>Активность участников</b>")
@@ -213,4 +319,10 @@ async def build_chat_summary(
     text = "\n".join(lines)
     if len(text) > 4000:
         text = text[:4000] + "\n\n<i>… сводка обрезана</i>"
-    return text
+
+    return SummaryResult(
+        text=text,
+        threads=threads,
+        messages=models,
+        chat_title=chat_title,
+    )

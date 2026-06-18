@@ -20,7 +20,13 @@ from aiogram.types import (
 )
 
 from src.analyzer import Analyzer
-from src.chat_summary import build_chat_summary
+from src.chat_summary import (
+    build_chat_summary,
+    SummaryResult,
+    themes_keyboard,
+    back_to_themes_button,
+    build_thread_detail,
+)
 from src.database import (
     Database,
     ChatSettings,
@@ -181,6 +187,8 @@ def create_group_router(db: Database, analyzer: Analyzer) -> Router:
     # chat_id -> (user_id, menu_message_id, kind): ждём текстовый ввод.
     # kind ∈ {"time", "hours", "summary_period"} — что именно ожидаем от админа.
     pending_input: dict[int, tuple[int, int, str]] = {}
+    # chat_id -> SummaryResult: последняя автосводка для интерактивных кнопок
+    summary_state: dict[int, SummaryResult] = {}
 
     async def _is_admin(bot: Bot, chat_id: int, user_id: int) -> bool:
         try:
@@ -279,7 +287,7 @@ def create_group_router(db: Database, analyzer: Analyzer) -> Router:
                     pass
 
             period = Period(hours=hours)
-            text = await build_chat_summary(messages, chat_title, period.label, analyzer)
+            result = await build_chat_summary(messages, chat_title, period.label, analyzer)
 
             if status_msg_id:
                 try:
@@ -287,9 +295,14 @@ def create_group_router(db: Database, analyzer: Analyzer) -> Router:
                 except Exception:
                     pass
 
+            kb = themes_keyboard(result.threads, 0) if result.threads else None
             await bot.send_message(
-                chat_id, text, parse_mode=HTML, disable_web_page_preview=True,
+                chat_id, result.text, parse_mode=HTML,
+                reply_markup=kb, disable_web_page_preview=True,
             )
+
+            if result.threads:
+                summary_state[chat_id] = result
 
         except Exception as e:
             logger.exception("Group summary error for chat %s: %s", chat_id, e)
@@ -587,6 +600,107 @@ def create_group_router(db: Database, analyzer: Analyzer) -> Router:
                     pass
             return
 
+        await cq.answer()
+
+    # ---- интерактивные кнопки тем автосводки --------------------------------
+
+    @router.callback_query(F.data.startswith("gthr:"))
+    async def group_show_thread(cq: CallbackQuery):
+        """Показать сообщения темы по кнопке в автосводке."""
+        if cq.from_user is None or cq.message is None or cq.data is None:
+            return
+        chat_id = cq.message.chat.id
+        bot = cq.message.bot
+
+        if not await _is_admin(bot, chat_id, cq.from_user.id):
+            await cq.answer("⛔ Только для администраторов.", show_alert=True)
+            return
+
+        st = summary_state.get(chat_id)
+        if not st:
+            await cq.answer("Сессия устарела. Запустите /summary заново.", show_alert=True)
+            return
+
+        try:
+            idx = int(cq.data.split(":", 1)[1])
+        except (ValueError, IndexError):
+            await cq.answer()
+            return
+
+        if idx < 0 or idx >= len(st.threads):
+            await cq.answer()
+            return
+
+        thread = st.threads[idx]
+        text = build_thread_detail(thread, st.messages, idx)
+        try:
+            await cq.message.edit_text(
+                text, reply_markup=back_to_themes_button(),
+                parse_mode=HTML, disable_web_page_preview=True,
+            )
+        except Exception:
+            pass
+        await cq.answer()
+
+    @router.callback_query(F.data == "gthr_back")
+    async def group_back_to_themes(cq: CallbackQuery):
+        """Возврат от сообщений темы к списку тем."""
+        if cq.from_user is None or cq.message is None:
+            return
+        chat_id = cq.message.chat.id
+        bot = cq.message.bot
+
+        if not await _is_admin(bot, chat_id, cq.from_user.id):
+            await cq.answer("⛔ Только для администраторов.", show_alert=True)
+            return
+
+        st = summary_state.get(chat_id)
+        if not st:
+            await cq.answer()
+            return
+
+        try:
+            await cq.message.edit_text(
+                st.text, reply_markup=themes_keyboard(st.threads, 0),
+                parse_mode=HTML, disable_web_page_preview=True,
+            )
+        except Exception:
+            pass
+        await cq.answer()
+
+    @router.callback_query(F.data.startswith("gpg:"))
+    async def group_paginate(cq: CallbackQuery):
+        """Перелистывание страниц списка тем."""
+        if cq.from_user is None or cq.message is None or cq.data is None:
+            return
+        chat_id = cq.message.chat.id
+        bot = cq.message.bot
+
+        if not await _is_admin(bot, chat_id, cq.from_user.id):
+            await cq.answer("⛔ Только для администраторов.", show_alert=True)
+            return
+
+        st = summary_state.get(chat_id)
+        if not st:
+            await cq.answer()
+            return
+
+        try:
+            page = int(cq.data.split(":", 1)[1])
+        except (ValueError, IndexError):
+            await cq.answer()
+            return
+
+        try:
+            await cq.message.edit_reply_markup(
+                reply_markup=themes_keyboard(st.threads, page),
+            )
+        except Exception:
+            pass
+        await cq.answer()
+
+    @router.callback_query(F.data == "noop")
+    async def group_noop(cq: CallbackQuery):
         await cq.answer()
 
     # ---- логирование всех текстовых сообщений группы ------------------------
