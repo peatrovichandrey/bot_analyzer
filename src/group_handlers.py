@@ -57,7 +57,23 @@ WEEKDAY_FULL = [
 ]
 
 MIN_PERIOD_HOURS = 1
-MAX_PERIOD_HOURS = 24 * 30  # до 30 дней — верхняя граница промежутка автосводки
+MAX_PERIOD_HOURS = 24 * 30
+
+PROGRESS_STEPS = 4
+
+
+def _progress_bar(step: int, total: int = PROGRESS_STEPS) -> str:
+    step = max(0, min(total, step))
+    return "🟩" * step + "⬜" * (total - step)
+
+
+def _progress_text(step: int, label: str, total: int = PROGRESS_STEPS) -> str:
+    pct = int(step * 100 / total) if total else 0
+    return (
+        f"{_progress_bar(step, total)}  <b>{pct}%</b>\n"
+        f"<i>Шаг {step} из {total}</i>\n\n"
+        f"⏳ {label}"
+    )
 
 SUMMARY_PERIODS = [
     (1, "1ч"), (2, "2ч"), (3, "3ч"), (6, "6ч"),
@@ -255,7 +271,8 @@ def create_group_router(db: Database, analyzer: Analyzer) -> Router:
                 try:
                     await bot.edit_message_text(
                         chat_id=chat_id, message_id=status_msg_id,
-                        text=f"⏳ Читаю сообщения за {Period(hours=hours).label}…",
+                        text=_progress_text(1, f"Читаю сообщения за {Period(hours=hours).label}…"),
+                        parse_mode=HTML,
                     )
                 except Exception:
                     pass
@@ -281,17 +298,33 @@ def create_group_router(db: Database, analyzer: Analyzer) -> Router:
                 try:
                     await bot.edit_message_text(
                         chat_id=chat_id, message_id=status_msg_id,
-                        text=f"⏳ Анализирую {len(messages)} сообщений…",
+                        text=_progress_text(2, f"Анализирую {len(messages)} сообщений…"),
+                        parse_mode=HTML,
                     )
                 except Exception:
                     pass
 
             period = Period(hours=hours)
+
+            if status_msg_id:
+                try:
+                    await bot.edit_message_text(
+                        chat_id=chat_id, message_id=status_msg_id,
+                        text=_progress_text(3, "Готовлю сводку…"),
+                        parse_mode=HTML,
+                    )
+                except Exception:
+                    pass
+
             result = await build_chat_summary(messages, chat_title, period.label, analyzer)
 
             if status_msg_id:
                 try:
-                    await bot.delete_message(chat_id=chat_id, message_id=status_msg_id)
+                    await bot.edit_message_text(
+                        chat_id=chat_id, message_id=status_msg_id,
+                        text=_progress_text(4, "Отправляю…"),
+                        parse_mode=HTML,
+                    )
                 except Exception:
                     pass
 
@@ -300,6 +333,12 @@ def create_group_router(db: Database, analyzer: Analyzer) -> Router:
                 chat_id, result.text, parse_mode=HTML,
                 reply_markup=kb, disable_web_page_preview=True,
             )
+
+            if status_msg_id:
+                try:
+                    await bot.delete_message(chat_id=chat_id, message_id=status_msg_id)
+                except Exception:
+                    pass
 
             if result.threads:
                 summary_state[chat_id] = result
