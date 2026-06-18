@@ -48,10 +48,10 @@ DATE_RANGES: list[tuple[str, int]] = [
 ]
 HTML_PARSE = "HTML"
 TELEGRAM_TEXT_LIMIT = 4096
+SUMMARY_PREVIEW_LIMIT = 3600
 THREAD_PREVIEW_LIMIT = 3800
 
 PROGRESS_STEPS = 4
-MAX_THREADS_IN_SUMMARY = 30  # Telegram limit: 4096 chars
 DIGIT_EMOJI = {
     1: "1️⃣", 2: "2️⃣", 3: "3️⃣",
     4: "4️⃣", 5: "5️⃣", 6: "6️⃣",
@@ -289,13 +289,13 @@ def _progress_text(step: int, label: str, total: int = PROGRESS_STEPS) -> str:
     )
 
 
-def _build_summary(
+def _summary_header(
     chat_title: str, threads: list[ThreadGroup], msgs: list[M], period: Period,
-) -> str:
+) -> list[str]:
     unique_authors = len({m.sender_name for m in msgs})
     n_msgs = len(msgs)
     n_thr = len(threads)
-    head = [
+    return [
         f"📋 <b>СВОДКА ЧАТА</b>",
         f"<i>«{escape(chat_title)}»</i>",
         THICK_SEP,
@@ -308,28 +308,86 @@ def _build_summary(
         THIN_SEP,
         "",
     ]
-    shown = threads[:MAX_THREADS_IN_SUMMARY]
-    for i, t in enumerate(shown, 1):
-        names = sorted({m.sender_name for mid in t.message_ids
-                        for m in msgs if m.id == mid})
+
+
+def _summary_thread_block(i: int, t: ThreadGroup, msg_by_id: dict[int, M]) -> list[str]:
+    names = sorted({
+        m.sender_name for mid in t.message_ids
+        if (m := msg_by_id.get(mid)) is not None
+    })
+    msg_count = len(t.message_ids)
+    icon = THREAD_TYPE_ICON.get(t.type, "💬")
+    digit = _digit(i)
+    lines = [f"{digit} {icon} <b>{escape(t.comment)}</b>"]
+    meta_parts = [
+        f"<i>{THREAD_TYPE_LABEL.get(t.type, 'Обсуждение')}</i>",
+        f"<code>{msg_count}</code> {_pl(msg_count, 'сообщ.', 'сообщ.', 'сообщ.')}",
+    ]
+    if names:
+        short_names = ', '.join(names[:3])
+        if len(names) > 3:
+            short_names += f" +{len(names) - 3}"
+        meta_parts.append(f"<i>👤 {escape(short_names)}</i>")
+    lines.append(f"   <i>└</i> {' · '.join(meta_parts)}")
+    lines.append("")
+    return lines
+
+
+def _build_summary_texts(
+    chat_title: str, threads: list[ThreadGroup], msgs: list[M], period: Period,
+) -> tuple[str, str, bool]:
+    msg_by_id = {m.id: m for m in msgs}
+    preview = _summary_header(chat_title, threads, msgs, period)
+    plain = [
+        f"Сводка чата: {chat_title}",
+        f"Период: {period.label}",
+        f"Сообщений: {len(msgs)}",
+        f"Тем: {len(threads)}",
+        "",
+        "Темы",
+    ]
+
+    shown_count = 0
+    can_add_preview = True
+    for i, t in enumerate(threads, 1):
+        block = _summary_thread_block(i, t, msg_by_id)
+        candidate = "\n".join([*preview, *block])
+        if can_add_preview and len(candidate) <= SUMMARY_PREVIEW_LIMIT:
+            preview.extend(block)
+            shown_count += 1
+        else:
+            can_add_preview = False
+
+        names = sorted({
+            m.sender_name for mid in t.message_ids
+            if (m := msg_by_id.get(mid)) is not None
+        })
         msg_count = len(t.message_ids)
-        icon = THREAD_TYPE_ICON.get(t.type, "💬")
-        digit = _digit(i)
-        head.append(f"{digit} {icon} <b>{escape(t.comment)}</b>")
-        meta_parts = [
-            f"<i>{THREAD_TYPE_LABEL.get(t.type, 'Обсуждение')}</i>",
-            f"<code>{msg_count}</code> {_pl(msg_count, 'сообщ.', 'сообщ.', 'сообщ.')}",
-        ]
+        plain.extend([
+            "",
+            f"{i}. {t.comment}",
+            f"Тип: {THREAD_TYPE_LABEL.get(t.type, 'Обсуждение')}",
+            f"Сообщений в теме: {msg_count}",
+        ])
         if names:
-            short_names = ', '.join(names[:3])
-            if len(names) > 3:
-                short_names += f" +{len(names) - 3}"
-            meta_parts.append(f"<i>👤 {escape(short_names)}</i>")
-        head.append(f"   <i>└</i> {' · '.join(meta_parts)}")
-        head.append("")
-    if n_thr > MAX_THREADS_IN_SUMMARY:
-        head.append(f"<i>… и ещё {n_thr - MAX_THREADS_IN_SUMMARY} тем (показаны первые {MAX_THREADS_IN_SUMMARY})</i>")
-    return "\n".join(head).rstrip()
+            plain.append(f"Авторы: {', '.join(names)}")
+
+    truncated = shown_count < len(threads)
+    if truncated:
+        preview.extend([
+            (
+                f"<i>Показано {shown_count} из {len(threads)} "
+                f"{_pl(len(threads), 'темы', 'тем', 'тем')}."
+                " Полная сводка прикреплена TXT-файлом ниже.</i>"
+            )
+        ])
+    return "\n".join(preview).rstrip(), "\n".join(plain), truncated
+
+
+def _build_summary(
+    chat_title: str, threads: list[ThreadGroup], msgs: list[M], period: Period,
+) -> str:
+    return _build_summary_texts(chat_title, threads, msgs, period)[0]
 
 
 MEDIA_ICONS = {
@@ -427,7 +485,6 @@ def _build_thread_texts(
 
     truncated = shown < total
     if truncated:
-        hidden = total - shown
         preview_parts.extend([
             "",
             (
@@ -633,13 +690,27 @@ def create_router(user_client: UserClient, analyzer: Analyzer) -> Router:
 
             chat_username = await user_client.get_chat_username(chat_id)
 
-            summary = _build_summary(chat_title, threads, messages, period)
+            summary, full_summary, summary_truncated = _build_summary_texts(
+                chat_title, threads, messages, period,
+            )
             sent = await bot.send_message(
                 chat_id=uid, text=summary,
                 reply_markup=_themes_keyboard(threads, 0),
                 parse_mode=HTML_PARSE,
                 disable_web_page_preview=True,
             )
+            initial_doc_msg_ids = []
+            if summary_truncated:
+                f = BufferedInputFile(
+                    full_summary.encode("utf-8"),
+                    filename="summary_full.txt",
+                )
+                doc = await bot.send_document(
+                    chat_id=uid,
+                    document=f,
+                    caption="📄 Полная сводка TXT",
+                )
+                initial_doc_msg_ids.append(doc.message_id)
 
             sessions[uid] = {
                 "chat_title": chat_title,
@@ -654,7 +725,7 @@ def create_router(user_client: UserClient, analyzer: Analyzer) -> Router:
                 "summary_msg_id": sent.message_id,
                 "details_msg_id": None,
                 "stats_msg_id": None,
-                "doc_msg_ids": [],
+                "doc_msg_ids": initial_doc_msg_ids,
             }
 
         except ValueError as e:
@@ -1059,16 +1130,39 @@ def create_router(user_client: UserClient, analyzer: Analyzer) -> Router:
 
                 # Редактируем то же сообщение-сводку, показывая сообщения темы
                 s["view"] = "thread"
+                force_full_txt = False
                 try:
                     await cq.message.edit_text(
                         text, reply_markup=_back_to_themes_button(),
                         parse_mode=HTML_PARSE, disable_web_page_preview=True,
                     )
-                except TelegramBadRequest:
-                    pass
+                except TelegramBadRequest as e:
+                    logger.warning("Thread preview edit failed uid=%s idx=%s: %s", uid, idx, e)
+                    force_full_txt = True
+                    fallback = (
+                        f"{_theme_icon(thread)} <b>{escape(thread.comment[:200])}</b>\n\n"
+                        "Тема слишком большая или содержит сложную разметку. "
+                        "Полная версия прикреплена TXT-файлом ниже."
+                    )
+                    try:
+                        await cq.message.edit_text(
+                            fallback,
+                            reply_markup=_back_to_themes_button(),
+                            parse_mode=HTML_PARSE,
+                            disable_web_page_preview=True,
+                        )
+                    except Exception:
+                        sent_fallback = await bot.send_message(
+                            chat_id=uid,
+                            text=fallback,
+                            reply_markup=_back_to_themes_button(),
+                            parse_mode=HTML_PARSE,
+                            disable_web_page_preview=True,
+                        )
+                        s["summary_msg_id"] = sent_fallback.message_id
 
                 sent_doc_ids: list[int] = []
-                if is_truncated:
+                if is_truncated or force_full_txt:
                     f = BufferedInputFile(
                         full_text.encode("utf-8"),
                         filename=_safe_txt_filename(idx),

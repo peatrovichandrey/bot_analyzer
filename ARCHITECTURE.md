@@ -108,11 +108,13 @@ ThreadGroup(message_ids: list[int], comment: str, type: str)
      user_client.join_chat(link)        # вступаем (Telethon)
      user_client.get_messages(hours=…)  # читаем историю
      analyzer.analyze(messages, title)  # LLM → list[ThreadGroup]
-     _build_summary(...) + _themes_keyboard(threads, 0)  # шлём сводку
+     _build_summary_texts(...) + _themes_keyboard(threads, 0)  # шлём превью сводки
      sessions[uid] = {threads, messages, page, view, summary_msg_id, chat_username, …}
      user_client.leave_chat()           # выходим, если вступали ради анализа
 ```
 Прогресс показывается через `_progress_text()` (редактирование статус-сообщения).
+Если первичная сводка не помещается в лимит Telegram, бот отправляет только
+верхнюю часть списка тем и прикладывает `summary_full.txt` с полным списком.
 
 ### Обязательная подписка
 Для личного сценария перед использованием требуется подписка на канал из
@@ -147,12 +149,14 @@ ThreadGroup(message_ids: list[int], comment: str, type: str)
 сообщение форматирует `_format_message()` (автор, время, текст, для публичных
 чатов — ссылка `↗` на оригинал `https://t.me/<username>/<msg_id>`).
 
-Длинные темы не режутся вслепую. `show_thread` собирает превью через
-`_build_thread_texts`: в сообщение попадают только первые сообщения темы,
-которые помещаются в лимит Telegram (`THREAD_PREVIEW_LIMIT`). Если тема целиком
-не влезла, бот отправляет ниже `thread_<N>_full.txt` с полным plain-text
-содержимым темы. Если всё влезло, TXT-файл не создаётся. При переходе назад или
-на другую тему этот TXT удаляется вместе с документами темы (`doc_msg_ids`).
+Длинные тексты не режутся вслепую. Первичная сводка собирается через
+`_build_summary_texts`: в Telegram-сообщение попадают только верхние темы,
+которые помещаются в `SUMMARY_PREVIEW_LIMIT`, а полный список уходит в
+`summary_full.txt`. Экран темы собирается через `_build_thread_texts`: в
+сообщение попадают первые сообщения темы, которые помещаются в
+`THREAD_PREVIEW_LIMIT`, а полный текст темы уходит в `thread_<N>_full.txt`.
+Если всё влезло, TXT-файл не создаётся. При переходе назад или на другую тему
+эти TXT удаляются вместе с документами темы (`doc_msg_ids`).
 
 ### `Analyzer` (`src/analyzer.py`)
 - `analyze()`: **кэш по диапазону сообщений** (`_cache_key` = `chat_title` +
@@ -320,7 +324,8 @@ run_scheduler: каждые 60с → db.get_enabled_chats() → для кажд�
 - Поменять LLM → `config.ai_model` / `Analyzer` (analyzer.py).
 - Поменять канал обязательной подписки → `.env REQUIRED_CHANNEL` /
   `config.required_channel`.
-- Поменять поведение длинных тем → `THREAD_PREVIEW_LIMIT`, `_build_thread_texts`,
+- Поменять поведение длинных сводок/тем → `SUMMARY_PREVIEW_LIMIT`,
+  `THREAD_PREVIEW_LIMIT`, `_build_summary_texts`, `_build_thread_texts`,
   `_format_message_plain` (handlers.py).
 - Формат автосводки → `chat_summary.build_chat_summary`.
 ```
