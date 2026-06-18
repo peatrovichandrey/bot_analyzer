@@ -131,10 +131,34 @@ def _weekday_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+PRESET_TIMES = [
+    ("08:00", "🕗 08:00"), ("10:00", "🕙 10:00"),
+    ("12:00", "🕛 12:00"), ("14:00", "🕑 14:00"),
+    ("16:00", "🕓 16:00"), ("18:00", "🕕 18:00"),
+    ("20:00", "🕗 20:00"), ("22:00", "🕦 22:00"),
+]
+
+
 def _back_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="⬅️ Назад", callback_data="gs:back")],
     ])
+
+
+def _time_kb() -> InlineKeyboardMarkup:
+    """Клавиатура выбора времени отправки сводки."""
+    rows = []
+    row = []
+    for value, label in PRESET_TIMES:
+        row.append(InlineKeyboardButton(text=label, callback_data=f"gs:set_time:{value}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([InlineKeyboardButton(text="✍️ Своё время", callback_data="gs:set_time:custom")])
+    rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="gs:back")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def _summary_period_kb() -> InlineKeyboardMarkup:
@@ -435,19 +459,51 @@ def create_group_router(db: Database, analyzer: Analyzer) -> Router:
             return
 
         if action == "time":
-            pending_input[chat_id] = (cq.from_user.id, cq.message.message_id, "time")
+            pending_input.pop(chat_id, None)
             try:
                 await cq.message.edit_text(
-                    _settings_text(
-                        s,
-                        "✍️ <b>Отправьте время в формате HH:MM</b> "
-                        "<i>(например, 09:30)</i>",
-                    ),
-                    reply_markup=_back_kb(), parse_mode=HTML,
+                    _settings_text(s, "⏰ <b>Выберите время отправки сводки:</b>"),
+                    reply_markup=_time_kb(), parse_mode=HTML,
                 )
             except Exception:
                 pass
-            await cq.answer("Жду время HH:MM…")
+            await cq.answer()
+            return
+
+        if action.startswith("set_time:"):
+            value = action[len("set_time:"):]
+            if value == "custom":
+                pending_input[chat_id] = (cq.from_user.id, cq.message.message_id, "time")
+                try:
+                    await cq.message.edit_text(
+                        _settings_text(
+                            s,
+                            "✍️ <b>Отправьте время в формате HH:MM</b> "
+                            "<i>(например, 09:30)</i>",
+                        ),
+                        reply_markup=_back_kb(), parse_mode=HTML,
+                    )
+                except Exception:
+                    pass
+                await cq.answer("Жду время HH:MM…")
+                return
+
+            if not TIME_RE.match(value):
+                await cq.answer()
+                return
+
+            s_cur = await db.ensure_settings(chat_id, cq.message.chat.title or "")
+            fields_update: dict = {"summary_time": value}
+            if not s_cur.enabled:
+                fields_update["enabled"] = True
+                from datetime import datetime as _dt
+                fields_update["last_summary_ts"] = _dt.now().timestamp()
+            await db.update_settings(chat_id, **fields_update)
+            s.summary_time = value
+            if not s.enabled:
+                s.enabled = True
+            await _render_menu(cq, s)
+            await cq.answer(f"⏰ Время сводки: {value}")
             return
 
         if action == "period":
